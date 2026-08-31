@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-#
-# 新 VPS 一键设置脚本 v4
+
+# 新 VPS 一键设置脚本 v4.1
 # 支持：Debian 12 / Debian 13 / Ubuntu
 # 功能：Nftables + BBR + Chrony + SSH 公钥硬化 + Swap
 #
 # 用法：
-#   sudo ./setup.sh
-#   sudo ./setup.sh --auto
-#
+#   sudo bash setup_v2.sh
+#   sudo bash setup_v2.sh --auto
 
 set -Eeuo pipefail
 IFS=$'\n\t'
@@ -19,11 +18,14 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 SYSCTL_OPT_FILE="/etc/sysctl.d/99-vps-optimize.conf"
+
 NFTABLES_DIR="/etc/nftables.d"
 NFTABLES_BASE_FILE="${NFTABLES_DIR}/10-base.conf"
+NFTABLES_CUSTOM_FILE="${NFTABLES_DIR}/50-custom.conf"
 
-# 低编号文件优先被 sshd_config Include 读取
+# 低编号文件先被 Include 读取；OpenSSH 多数全局项以首次出现者为准
 SSH_DROPIN="/etc/ssh/sshd_config.d/00-security.conf"
+SSH_PORT_DROPIN="/etc/ssh/sshd_config.d/01-port.conf"
 SSH_OLD_DROPIN="/etc/ssh/sshd_config.d/60-security.conf"
 
 AUTO_MODE=false
@@ -38,8 +40,8 @@ fi
 
 print_banner() {
     echo
-    echo -e "${GREEN}  VPS Setup v4 | Debian 12/13 + Ubuntu${NC}"
-    echo -e "${YELLOW}  Nftables + BBR + Chrony + SSH Key Only + Swap${NC}"
+    echo -e "${GREEN}VPS Setup v4.1 | Debian 12/13 + Ubuntu${NC}"
+    echo -e "${YELLOW}Nftables + BBR + Chrony + SSH Key Only + Swap${NC}"
     echo
 }
 
@@ -114,7 +116,7 @@ ensure_ssh_server() {
         DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server
     fi
 
-    # 修复：sshd: no hostkeys available -- exiting
+    # 修复部分精简系统缺失 HostKey 导致 sshd 无法工作的问题
     if ! compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
         warn "未找到 SSH HostKey，正在生成"
         ssh-keygen -A
@@ -141,7 +143,7 @@ get_ssh_port() {
         port=$(
             grep -RhsE '^[[:space:]]*Port[[:space:]]+[0-9]+' \
                 /etc/ssh/sshd_config /etc/ssh/sshd_config.d 2>/dev/null \
-            | awk '{print $2; exit}' || true
+                | awk '{print $2; exit}' || true
         )
     fi
 
@@ -155,7 +157,7 @@ configure_timezone() {
 
     if [[ "$current_tz" == "Asia/Shanghai" ]]; then
         success "时区已是 Asia/Shanghai"
-        return
+        return 0
     fi
 
     info "设置时区 Asia/Shanghai"
@@ -222,7 +224,7 @@ EOF
     if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" == "bbr" ]]; then
         success "BBR 已启用"
     else
-        warn "BBR 未确认生效，可能被 VPS 宿主机/容器限制"
+        warn "BBR 未确认生效，可能被 VPS 宿主机或容器限制"
     fi
 }
 
@@ -245,7 +247,8 @@ EOF
     cat > "$NFTABLES_BASE_FILE" <<EOF
 table inet filter {
     chain input {
-        type filter hook input priority filter; policy drop;
+        type filter hook input priority filter;
+        policy drop;
 
         iifname "lo" accept
         ct state established,related accept
@@ -258,18 +261,23 @@ table inet filter {
     }
 
     chain forward {
-        type filter hook forward priority filter; policy drop;
+        type filter hook forward priority filter;
+        policy drop;
     }
 
     chain output {
-        type filter hook output priority filter; policy accept;
+        type filter hook output priority filter;
+        policy accept;
     }
 }
 EOF
 
-    if [[ ! -f "${NFTABLES_DIR}/50-custom.conf" ]]; then
-        touch "${NFTABLES_DIR}/50-custom.conf"
-        warn "自定义防火墙规则请写入 ${NFTABLES_DIR}/50-custom.conf"
+    if [[ ! -f "$NFTABLES_CUSTOM_FILE" ]]; then
+        cat > "$NFTABLES_CUSTOM_FILE" <<'EOF'
+# 自定义 Nftables 规则写在此文件。
+# 注意：不要写 flush ruleset。
+EOF
+        warn "已创建 ${NFTABLES_CUSTOM_FILE}，可在其中添加自定义规则"
     fi
 
     nft -c -f /etc/nftables.conf
@@ -281,8 +289,9 @@ configure_firewall() {
 
     wait_for_apt
 
-    if dpkg-query -W -f='${Status}' ufw 2>/dev/null | grep -qx 'install ok installed'; then
-        warn "检测到 UFW，正在移除以避免与 nftables 规则冲突"
+    if dpkg-query -W -f='${Status}' ufw 2>/dev/null | \
+        grep -qx 'install ok installed'; then
+        warn "检测到 UFW，正在移除以避免与 Nftables 规则冲突"
         systemctl disable --now ufw >/dev/null 2>&1 || true
         DEBIAN_FRONTEND=noninteractive apt-get remove -y ufw
     fi
@@ -302,7 +311,7 @@ configure_firewall() {
     systemctl enable nftables >/dev/null 2>&1
     systemctl restart nftables
 
-    success "Nftables 已启用"
+    success "Nftables 已启用，SSH 端口 ${SSH_PORT} 已放行"
 }
 
 check_ssh_key() {
@@ -323,7 +332,7 @@ check_ssh_key() {
 }
 
 show_ssh_effective_config() {
-    sshd -T | grep -Ei \
+    sshd -T 2>/dev/null | grep -Ei \
         '^(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitrootlogin) ' || true
 }
 
@@ -338,6 +347,9 @@ restore_ssh_dropin() {
 }
 
 configure_ssh() {
+    local backup_dropin=""
+    local root_login_value=""
+
     info "SSH 安全加固（仅公钥认证）"
 
     if ! check_ssh_key; then
@@ -347,19 +359,18 @@ configure_ssh() {
 
     mkdir -p /etc/ssh/sshd_config.d
 
-    # 删除旧脚本遗留规则，避免多文件冲突
+    # 删除旧版脚本遗留的高编号安全配置，避免规则冲突
     rm -f "$SSH_OLD_DROPIN"
 
-    local backup_dropin=""
     if [[ -f "$SSH_DROPIN" ]]; then
         backup_dropin="${SSH_DROPIN}.backup.$(date +%Y%m%d_%H%M%S)"
         cp -a "$SSH_DROPIN" "$backup_dropin"
     fi
 
     cat > "$SSH_DROPIN" <<'EOF'
-# Managed by setup.sh
-# 00- 前缀确保优先于 cloud-init 等高编号 drop-in 文件读取。
-# root 仅可通过 SSH 公钥认证登录。
+# Managed by setup_v2.sh
+# 00- 前缀确保先于 cloud-init 等高编号 drop-in 文件读取。
+# root 仅允许使用 SSH 公钥登录。
 
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -377,10 +388,15 @@ EOF
     show_ssh_effective_config
     echo
 
-    if ! sshd -T | grep -qx 'passwordauthentication no' || \
-       ! sshd -T | grep -qx 'kbdinteractiveauthentication no' || \
-       ! sshd -T | grep -qx 'pubkeyauthentication yes' || \
-       ! sshd -T | grep -qx 'permitrootlogin prohibit-password'; then
+    # OpenSSH 可能将 prohibit-password 规范化显示成 without-password。
+    # 两者的安全语义相同：禁止 root 密码认证，仅允许公钥认证。
+    root_login_value=$(sshd -T 2>/dev/null | awk '/^permitrootlogin / {print $2; exit}')
+
+    if ! sshd -T 2>/dev/null | grep -qx 'passwordauthentication no' || \
+       ! sshd -T 2>/dev/null | grep -qx 'kbdinteractiveauthentication no' || \
+       ! sshd -T 2>/dev/null | grep -qx 'pubkeyauthentication yes' || \
+       [[ "$root_login_value" != "prohibit-password" && \
+          "$root_login_value" != "without-password" ]]; then
 
         restore_ssh_dropin "$backup_dropin"
         die "SSH 配置未按预期生效，已恢复原配置"
@@ -388,14 +404,14 @@ EOF
 
     systemctl reload "$SSH_SERVICE"
 
-    success "SSH 加固完成：密码/PAM交互认证已禁用，root 仅允许公钥"
+    success "SSH 加固完成：密码/PAM 交互认证已禁用，root 仅允许公钥"
     warn "请保持当前 SSH 会话，并另开终端测试登录成功后再退出"
 }
 
 change_ssh_port() {
     local new_port="${1:-}"
     local old_port="$SSH_PORT"
-    local config_backup=""
+    local backup_port_dropin=""
 
     if ! [[ "$new_port" =~ ^[0-9]+$ ]] || \
        (( new_port < 1024 || new_port > 65535 )); then
@@ -408,48 +424,59 @@ change_ssh_port() {
         return 0
     fi
 
-    info "修改 SSH 端口: $old_port -> $new_port"
+    info "修改 SSH 端口: ${old_port} -> ${new_port}"
 
-    config_backup="/etc/ssh/sshd_config.backup.$(date +%Y%m%d_%H%M%S)"
-    cp -a /etc/ssh/sshd_config "$config_backup"
+    if [[ -f "$SSH_PORT_DROPIN" ]]; then
+        backup_port_dropin="${SSH_PORT_DROPIN}.backup.$(date +%Y%m%d_%H%M%S)"
+        cp -a "$SSH_PORT_DROPIN" "$backup_port_dropin"
+    fi
 
-    # 端口统一由单独的 01-port.conf 管理，避免反复 sed 主配置
-    cat > /etc/ssh/sshd_config.d/01-port.conf <<EOF
-# Managed by setup.sh
+    cat > "$SSH_PORT_DROPIN" <<EOF
+# Managed by setup_v2.sh
 Port ${new_port}
 EOF
 
     if ! sshd -t; then
-        rm -f /etc/ssh/sshd_config.d/01-port.conf
-        warn "SSH 端口配置验证失败，已取消"
+        if [[ -n "$backup_port_dropin" && -f "$backup_port_dropin" ]]; then
+            mv -f "$backup_port_dropin" "$SSH_PORT_DROPIN"
+        else
+            rm -f "$SSH_PORT_DROPIN"
+        fi
+        warn "SSH 端口配置校验失败，已恢复"
         return 1
     fi
 
-    # 先装载允许新端口的规则，再 reload SSH
-    apply_nftables_rules "$new_port"
-    systemctl reload "$SSH_SERVICE"
+    # 先放行新端口，再重载 SSH；已建立的当前连接不会被中断
+    if command -v nft >/dev/null 2>&1 && \
+       systemctl is-enabled nftables >/dev/null 2>&1; then
+        apply_nftables_rules "$new_port"
+        systemctl restart nftables
+    else
+        warn "Nftables 未启用；请确认云防火墙及系统防火墙已放行 ${new_port}/TCP"
+    fi
 
+    systemctl reload "$SSH_SERVICE"
     SSH_PORT="$new_port"
 
-    success "SSH 端口已修改为: $new_port"
-    warn "务必另开窗口测试：ssh -p $new_port root@你的服务器IP"
+    success "SSH 端口已修改为: ${new_port}"
+    warn "请使用新终端测试：ssh -p ${new_port} root@你的服务器IP"
 }
 
 create_swap() {
     local size="${1:-}"
 
     if [[ -f /swapfile ]]; then
-        success "Swap 已存在"
+        success "Swap 文件已存在"
         swapon --show || true
         return 0
     fi
 
     if ! [[ "$size" =~ ^[1-9][0-9]*[MG]$ ]]; then
-        warn "Swap 大小无效，应为如 512M、1G、2G"
+        warn "Swap 大小格式错误，例如：512M、1G、2G"
         return 1
     fi
 
-    info "创建 Swap: $size"
+    info "创建 ${size} Swap"
 
     if ! fallocate -l "$size" /swapfile 2>/dev/null; then
         warn "fallocate 不可用，使用 dd 创建"
@@ -486,17 +513,6 @@ create_swap() {
     swapon --show
 }
 
-ask_yes_no() {
-    local prompt="$1"
-    local default="${2:-N}"
-    local answer=""
-
-    read -r -p "$(echo -e "${YELLOW}?${NC} ${prompt} [${default}]: ")" answer
-    answer="${answer:-$default}"
-
-    [[ "$answer" =~ ^[Yy]$ ]]
-}
-
 show_status() {
     echo
     echo -e "${CYAN}--- 系统 ---${NC}"
@@ -524,7 +540,7 @@ show_status() {
 
     echo
     echo -e "${CYAN}--- Nftables ---${NC}"
-    nft list ruleset 2>/dev/null | head -n 60 || true
+    nft list ruleset 2>/dev/null | head -n 80 || true
 }
 
 run_auto_mode() {
