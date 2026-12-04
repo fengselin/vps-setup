@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# 新 VPS 一键设置脚本 v4.1
+# 新 VPS 一键设置脚本 v4.2
 # 支持：Debian 12 / Debian 13 / Ubuntu
 # 功能：Nftables + BBR + Chrony + SSH 公钥硬化 + Swap
 #
@@ -180,6 +180,33 @@ configure_time_sync() {
     fi
 
     success "Chrony 已配置"
+}
+
+remove_qemu_guest_agent() {
+    local answer=""
+
+    info "卸载 QEMU Guest Agent"
+
+    if ! dpkg-query -W -f='${Status}' qemu-guest-agent 2>/dev/null | \
+        grep -qx 'install ok installed'; then
+        success "qemu-guest-agent 未安装，无需卸载"
+        return 0
+    fi
+
+    warn "卸载后，宿主机可能无法再通过 Guest Agent 获取虚拟机信息、执行优雅关机或配合快照冻结文件系统。"
+    read -r -p "确认卸载 qemu-guest-agent？[y/N]: " answer
+
+    case "$answer" in
+        y|Y|yes|YES)
+            wait_for_apt
+            systemctl disable --now qemu-guest-agent.service >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get purge -y qemu-guest-agent
+            success "qemu-guest-agent 已卸载"
+            ;;
+        *)
+            info "已取消卸载"
+            ;;
+    esac
 }
 
 configure_hostname() {
@@ -581,7 +608,8 @@ run_interactive_mode() {
         echo "6) 防火墙（Nftables）"
         echo "7) 虚拟内存（Swap）"
         echo "8) 开启 BBR"
-        echo "9) 退出"
+        echo "9) 卸载 QEMU Guest Agent"
+        echo "10) 退出"
 
         read -r -p "选择: " choice
 
@@ -616,6 +644,9 @@ run_interactive_mode() {
                 enable_bbr
                 ;;
             9)
+                remove_qemu_guest_agent
+                ;;
+            10)
                 exit 0
                 ;;
             *)
