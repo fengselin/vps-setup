@@ -1,0 +1,193 @@
+name: Build N1 XHTTP
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "私有仓库中的分支、发布标签或提交 SHA；默认 lx"
+        required: true
+        default: "lx"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-n1-xhttp-${{ github.ref }}-${{ inputs.source_ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Linux ARM64 XHTTP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout private repository and submodules
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: true
+
+      - name: Read pinned Go version
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f go.version
+          toolchain="$(tr -d '[:space:]' < go.version)"
+          if [[ ! "$toolchain" =~ ^go[0-9]+\.[0-9]+([.][0-9]+)?$ ]]; then
+            echo "Invalid go.version: $toolchain" >&2
+            exit 1
+          fi
+          echo "version=${toolchain#go}" >> "$GITHUB_OUTPUT"
+          echo "Pinned toolchain: $toolchain"
+
+      - name: Setup pinned Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ steps.toolchain.outputs.version }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Verify source and inspect version generation
+        shell: bash
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+
+          test -f Makefile.lx
+          test -f go.mod
+          export GOTOOLCHAIN="$(tr -d '[:space:]' < go.version)"
+
+          mkdir -p dist
+          git rev-parse HEAD > dist/source-commit.txt
+          git submodule status --recursive > dist/submodules.txt
+
+          {
+            echo "===== Source ====="
+            printf 'Repository: %s\n' "$GITHUB_REPOSITORY"
+            printf 'Requested ref: %s\n' "$SOURCE_REF"
+            printf 'Checked-out commit: %s\n' "$(git rev-parse HEAD)"
+            git log -1 --format='Date: %ci%nSubject: %s'
+            echo
+            echo "===== Go toolchain pin ====="
+            cat go.version
+            echo
+            echo "===== Upstream version ====="
+            if [[ -f upstream.version ]]; then cat upstream.version; else echo "not present"; fi
+            echo
+            echo "===== Submodules ====="
+            cat dist/submodules.txt
+            echo
+            echo "===== Go version ====="
+            go version
+            echo
+            echo "===== Makefile version target ====="
+            if make -f Makefile.lx lx-version > dist/make-version.txt 2>&1; then
+              cat dist/make-version.txt
+            else
+              cat dist/make-version.txt
+              echo "lx-version target failed" >&2
+              exit 1
+            fi
+          } 2>&1 | tee dist/source-info.txt
+
+      - name: Build N1 ARM64 binary
+        shell: bash
+        env:
+          GOOS: linux
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+
+          export GOTOOLCHAIN="$(tr -d '[:space:]' < go.version)"
+
+          TAGS="with_gvisor,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0,with_xhttp"
+          printf '%s\n' "$TAGS" > dist/build-tags.txt
+
+          make -f Makefile.lx lx-build \
+            LX_TAGS="$TAGS" \
+            LX_OUTPUT="dist/sing-box"
+
+          test -s dist/sing-box
+          chmod +x dist/sing-box
+
+          {
+            echo "===== Binary file information ====="
+            file dist/sing-box
+            readelf -h dist/sing-box | grep -E 'Class:|Machine:'
+            ls -lh dist/sing-box
+            echo
+            echo "===== Embedded Go build information ====="
+            go version -m dist/sing-box
+          } 2>&1 | tee dist/binary-build-info.txt
+
+      - name: Create archive and SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+
+          sha256sum sing-box > sing-box.sha256
+
+          tar -czf sing-box-lx-n1-linux-arm64-xhttp.tar.gz \
+            sing-box \
+            sing-box.sha256 \
+            source-commit.txt \
+            submodules.txt \
+            build-tags.txt \
+            source-info.txt \
+            make-version.txt \
+            binary-build-info.txt
+
+          sha256sum sing-box-lx-n1-linux-arm64-xhttp.tar.gz \
+            > sing-box-lx-n1-linux-arm64-xhttp.tar.gz.sha256
+
+          ls -lh sing-box sing-box-lx-n1-linux-arm64-xhttp.tar.gz
+          cat sing-box-lx-n1-linux-arm64-xhttp.tar.gz.sha256
+
+      - name: Write build summary
+        shell: bash
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## N1 XHTTP build"
+            echo
+            printf -- '- Repository: `%s`\n' "$GITHUB_REPOSITORY"
+            printf -- '- Requested ref: `%s`\n' "$SOURCE_REF"
+            printf -- '- Source commit: `%s`\n' "$(cat dist/source-commit.txt)"
+            printf -- '- Target: `linux/arm64`\n'
+            printf -- '- CGO: `disabled`\n'
+            printf -- '- Go: `%s`\n' "$(go version)"
+            printf -- '- Build tags: `%s`\n' "$(cat dist/build-tags.txt)"
+            echo
+            echo "### Makefile version"
+            echo '```text'
+            cat dist/make-version.txt
+            echo '```'
+            echo
+            echo "### Binary details"
+            echo '```text'
+            cat dist/binary-build-info.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: sing-box-lx-n1-xhttp-${{ inputs.source_ref }}
+          path: |
+            dist/sing-box-lx-n1-linux-arm64-xhttp.tar.gz
+            dist/sing-box-lx-n1-linux-arm64-xhttp.tar.gz.sha256
+            dist/sing-box.sha256
+          if-no-files-found: error
+          retention-days: 400
+          compression-level: 0
